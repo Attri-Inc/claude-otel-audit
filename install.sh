@@ -8,7 +8,7 @@ set -euo pipefail
 #   curl -fsSL https://raw.githubusercontent.com/Attri-Inc/claude-otel-audit/main/install.sh -o /tmp/cc-install.sh
 #   TEAM_ID=backend sudo bash /tmp/cc-install.sh
 #
-# Writes two things:
+# Writes three things:
 #   1. /Library/Application Support/ClaudeCode/managed-settings.json   (root-owned)
 #      — ENFORCED telemetry core (enable + exporters + endpoint). Reaches ALL surfaces
 #        (terminal, VS Code, desktop app). Cannot be turned off by the user.
@@ -18,6 +18,9 @@ set -euo pipefail
 #      but WITHOUT identity attributes (anonymous). Most usage is terminal, so this is by design.
 #   2. A managed block in the invoking user's ~/.zshrc
 #      — sets identity + dynamic project.cwd/project.name for TERMINAL/CLI sessions.
+#   3. /Library/Application Support/ClaudeCode/plan-usage-statusline.sh + a statusLine
+#      entry in ~/.claude/settings.json (wrapping any existing one) — forwards plan-limit
+#      usage % (claude_code.plan.utilization) for interactive terminal sessions.
 #
 # Identity (host.name / os.user / machine.id / developer.*) is AUTO-DERIVED — nothing typed.
 # Only team.id is human-supplied (via TEAM_ID env var, or prompted if a TTY is present).
@@ -125,10 +128,202 @@ WRAP
 chown "$REAL_USER" "$PROFILE"
 ok "managed block added to $PROFILE"
 
-# ---- 3. Verify -------------------------------------------------------------
+# ---- 3. Plan-usage forwarder (statusLine) ----------------------------------
+# Claude Code exposes plan-limit utilization (what /usage shows) only to the statusLine
+# command, not to its OTel export. Install a forwarder that sends it as the gauge
+# claude_code.plan.utilization, and wrap the user's existing statusLine so their bar
+# is unchanged. Lives in the user's settings.json (managed settings would replace
+# everyone's own statusLine outright).
+PLAN_USAGE_SCRIPT="${MANAGED_DIR}/plan-usage-statusline.sh"
+USER_SETTINGS="${REAL_HOME}/.claude/settings.json"
+say "Installing plan-usage forwarder"
+cat > "$PLAN_USAGE_SCRIPT" <<'PLAN_USAGE_EOF'
+#!/bin/bash
+# plan-usage-statusline — forward Claude plan-limit usage (%) to OTel (Attri.ai)
+#
+# Claude Code only exposes plan-limit utilization (the numbers /usage shows) to the
+# statusLine command, via stdin JSON `.rate_limits.<window>.used_percentage`. It is
+# not part of Claude Code's own OTel export. This script sits in the statusLine slot:
+#
+#   1. Runs the user's previous statusLine command (passed as args), feeding it the
+#      same stdin, and prints its output unchanged. No previous command -> prints nothing.
+#   2. In the background, at most once per THROTTLE_SECS per account, POSTs an OTLP/HTTP
+#      JSON gauge `claude_code.plan.utilization` (one data point per window) to the
+#      collector. Never blocks or breaks the status bar; all errors are swallowed.
+#
+# Usage in ~/.claude/settings.json:
+#   "statusLine": { "type": "command",
+#     "command": "bash '/Library/Application Support/ClaudeCode/plan-usage-statusline.sh' sh -c '<previous command>'" }
+# install.sh writes this file and wires it in, wrapping any existing statusLine.
+#
+# Env (all optional):
+#   CLAUDE_PLAN_USAGE_ENDPOINT   OTLP/HTTP base URL       (default https://otel.attri.live)
+#   CLAUDE_PLAN_USAGE_THROTTLE   min seconds between sends (default 60)
+#   CLAUDE_PLAN_USAGE_DRY_RUN=1  write payload to $STATE_DIR/last-payload.json, do not send
+# Debug: `touch ~/.claude/.plan-usage/debug` saves last input/payload/HTTP status there.
+#   _CLAUDE_OTEL_BASE_ATTRS      identity attrs set by the claude-otel-audit zshrc wrapper
+#
+# Needs: jq, curl (both ship with macOS 15+). bash 3.2 compatible.
+
+CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+ENDPOINT="${CLAUDE_PLAN_USAGE_ENDPOINT:-https://otel.attri.live}"
+THROTTLE_SECS="${CLAUDE_PLAN_USAGE_THROTTLE:-60}"
+STATE_DIR="$CFG/.plan-usage"
+
+# Read stdin once (same guards as caveman-statusline.sh: never wedge the bar).
+INPUT=""
+if [ ! -t 0 ]; then
+  IFS= read -r -d '' -t 1 INPUT
+fi
+
+# 1. Previous statusline, unchanged.
+if [ $# -gt 0 ]; then
+  printf '%s' "$INPUT" | "$@"
+fi
+
+# 2. Forward usage (background, detached).
+send_usage() {
+  command -v jq >/dev/null 2>&1 || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+
+  # Only subscribers get rate_limits; skip API-key / Bedrock / Vertex sessions.
+  local windows
+  windows=$(printf '%s' "$INPUT" | jq -c '
+    (.rate_limits // {}) | to_entries
+    | map(select(.value | type == "object" and (.used_percentage | type == "number")))
+    | map({window: .key, pct: .value.used_percentage, resets_at: (.value.resets_at // 0)})
+  ' 2>/dev/null)
+  [ -n "$windows" ] && [ "$windows" != "[]" ] || return 0
+
+  # Account identity: statusline JSON has none, so read the logged-in OAuth account.
+  local acct
+  acct=$(jq -c '.oauthAccount // {} | {email: (.emailAddress // ""), uuid: (.accountUuid // ""), org: (.organizationUuid // ""), plan: (.planDisplayName // "")}' \
+    "$HOME/.claude.json" 2>/dev/null)
+  [ -n "$acct" ] || return 0
+  local uuid
+  uuid=$(printf '%s' "$acct" | jq -r '.uuid')
+  [ -n "$uuid" ] || return 0
+
+  # Throttle per account.
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  local stamp="$STATE_DIR/last-$uuid" now last
+  now=$(date +%s)
+  last=$(cat "$stamp" 2>/dev/null || echo 0)
+  [ $((now - last)) -ge "$THROTTLE_SECS" ] || return 0
+  echo "$now" > "$stamp"
+
+  # Every open session reports the % from its OWN last API call, so an idle session
+  # sends a stale, lower value. Within one window (same resets_at) usage only rises,
+  # so keep the per-account peak on disk and send that; drop windows already reset.
+  local peak="$STATE_DIR/peak-$uuid.json" merged
+  merged=$(jq -c -n --argjson w "$windows" --argjson now "$now" \
+    --argjson s "$(cat "$peak" 2>/dev/null || echo '{}')" '
+    reduce $w[] as $x ($s;
+      .[$x.window] as $old
+      | if $old == null or $x.resets_at > $old.resets_at then .[$x.window] = $x
+        elif $x.resets_at == $old.resets_at and $x.pct > $old.pct then .[$x.window].pct = $x.pct
+        else . end)
+    | with_entries(select(.value.resets_at > $now))' 2>/dev/null)
+  [ -n "$merged" ] || return 0
+  printf '%s\n' "$merged" > "$peak.$$" && mv -f "$peak.$$" "$peak"
+  windows=$(printf '%s' "$merged" | jq -c '[.[]]')
+  [ "$windows" != "[]" ] || return 0
+
+  local payload
+  payload=$(jq -n -c \
+    --argjson w "$windows" --argjson a "$acct" \
+    --arg base "${_CLAUDE_OTEL_BASE_ATTRS:-}" \
+    --arg ts "${now}000000000" '
+    def kv(k; v): {key: k, value: {stringValue: (v | tostring)}};
+    {resourceMetrics: [{
+      resource: {attributes: (
+        [kv("service.name"; "claude-code")]
+        + ($base | split(",") | map(select(contains("=")) | split("=") | kv(.[0]; .[1:] | join("="))))
+      )},
+      scopeMetrics: [{
+        scope: {name: "attri.plan-usage-statusline", version: "1"},
+        metrics: [{
+          name: "claude_code.plan.utilization",
+          unit: "%",
+          description: "Claude plan rate-limit window used (0-100), as reported by Anthropic",
+          gauge: {dataPoints: [$w[] | {
+            timeUnixNano: $ts,
+            asDouble: (.pct | tonumber),
+            # Stable attrs only: one series per account+window. Per-session or per-reset
+            # attrs would split it into many series that SigNoz then sums into wrong totals.
+            attributes: ([
+              kv("window"; .window),
+              kv("user.email"; $a.email),
+              kv("user.account_uuid"; $a.uuid),
+              kv("organization.id"; $a.org),
+              kv("plan"; $a.plan)
+            ] | map(select(.value.stringValue != "")))
+          }]}
+        }]
+      }]
+    }]}')
+  [ -n "$payload" ] || return 0
+
+  if [ "${CLAUDE_PLAN_USAGE_DRY_RUN:-}" = "1" ]; then
+    printf '%s\n' "$payload" > "$STATE_DIR/last-payload.json"
+    return 0
+  fi
+  if [ -f "$STATE_DIR/debug" ]; then
+    printf '%s\n' "$INPUT" > "$STATE_DIR/last-input.json"
+    printf '%s %s\n' "$(date '+%H:%M:%S')" "$windows" >> "$STATE_DIR/history.log"
+    printf '%s\n' "$payload" > "$STATE_DIR/last-payload.json"
+    curl -s -o "$STATE_DIR/last-response.txt" -w '%{http_code}\n' --max-time 5 -X POST "$ENDPOINT/v1/metrics" \
+      -H 'Content-Type: application/json' --data "$payload" > "$STATE_DIR/last-status.txt"
+    return 0
+  fi
+  curl -s -o /dev/null --max-time 5 -X POST "$ENDPOINT/v1/metrics" \
+    -H 'Content-Type: application/json' --data "$payload"
+}
+
+( send_usage >/dev/null 2>&1 & ) 2>/dev/null
+exit 0
+PLAN_USAGE_EOF
+chmod 755 "$PLAN_USAGE_SCRIPT"
+chown root:wheel "$PLAN_USAGE_SCRIPT"
+ok "forwarder written to ${PLAN_USAGE_SCRIPT}"
+command -v jq >/dev/null || warn "jq not found — forwarder will stay idle (macOS 15+ ships /usr/bin/jq)"
+
+# Wrap (not replace) the existing statusLine. Idempotent; invalid JSON is left untouched.
+sudo -u "$REAL_USER" mkdir -p "${REAL_HOME}/.claude"
+# Runs as the user, not root: a symlinked .bak path must not become a root-owned write.
+[[ -f "$USER_SETTINGS" ]] && sudo -u "$REAL_USER" cp "$USER_SETTINGS" "${USER_SETTINGS}.bak.claude-otel"
+if sudo -u "$REAL_USER" python3 - "$USER_SETTINGS" "$PLAN_USAGE_SCRIPT" <<'STATUSLINE_PY'
+import json, os, shlex, sys
+path, script = sys.argv[1], sys.argv[2]
+data = {}
+if os.path.exists(path):
+    with open(path) as f:
+        data = json.load(f)  # raises on invalid JSON -> installer warns, file untouched
+sl = data.get("statusLine") or {}
+old = sl.get("command", "") if sl.get("type") == "command" else ""
+if "plan-usage-statusline.sh" in old:
+    sys.exit(0)
+cmd = "bash " + shlex.quote(script)
+if old:
+    cmd += " sh -c " + shlex.quote(old)
+data["statusLine"] = {**sl, "type": "command", "command": cmd}
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.replace(tmp, path)
+STATUSLINE_PY
+then
+    ok "statusLine wired in ${USER_SETTINGS} (existing statusLine preserved)"
+else
+    warn "could not update ${USER_SETTINGS} (invalid JSON?) — plan usage % will not be reported"
+fi
+
+# ---- 4. Verify -------------------------------------------------------------
 echo ""; say "── Verify ──"
 [[ -f "$MANAGED_FILE" ]] && ok "managed-settings present" || warn "managed-settings missing"
 grep -q "claude-otel-audit" "$PROFILE" && ok "wrapper present in profile" || warn "wrapper missing"
+[[ -x "$PLAN_USAGE_SCRIPT" ]] && ok "plan-usage forwarder present" || warn "plan-usage forwarder missing"
 command -v claude >/dev/null && ok "claude CLI: $(claude --version 2>/dev/null || echo '?')" || warn "claude CLI not in PATH for this shell (fine if installed per-user)"
 code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 6 -X POST "${OTEL_ENDPOINT}/v1/logs" 2>/dev/null || echo "000")
 case "$code" in
