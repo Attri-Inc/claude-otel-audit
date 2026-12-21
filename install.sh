@@ -112,7 +112,8 @@ JSON
 chmod 644 "$MANAGED_FILE"
 chown root:wheel "$MANAGED_FILE"
 if [[ -n "$JQ" ]]; then
-    "$JQ" empty "$MANAGED_FILE" 2>/dev/null && ok "managed-settings.json written and valid JSON" || die "managed-settings.json is not valid JSON"
+    # As the user, never root: $JQ may live in a user-writable dir (/opt/homebrew/bin).
+    sudo -u "$REAL_USER" "$JQ" empty "$MANAGED_FILE" 2>/dev/null && ok "managed-settings.json written and valid JSON" || die "managed-settings.json is not valid JSON"
 else
     ok "managed-settings.json written (not validated: jq missing)"
 fi
