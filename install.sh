@@ -255,11 +255,12 @@ send_usage() {
   windows=$(printf '%s' "$merged" | jq -c '[.[]]')
   [ "$windows" != "[]" ] || return 0
 
-  # Throttle the network sends (not the peak tracking) per account.
+  # Send at once when the peak changed (e.g. right after a chat response raised the %);
+  # otherwise at most once per THROTTLE_SECS per account, so redraws don't flood the collector.
   local stamp="$STATE_DIR/last-$uuid" last
   last=$(cat "$stamp" 2>/dev/null)
   case "$last" in ''|*[!0-9]*) last=0 ;; esac
-  [ $((now - last)) -ge "$THROTTLE_SECS" ] || return 0
+  [ "$merged" != "$prev" ] || [ $((now - last)) -ge "$THROTTLE_SECS" ] || return 0
   echo "$now" > "$stamp"
 
   send_weekly_log "$merged" "$acct" "$uuid" "$now"
