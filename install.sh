@@ -22,6 +22,8 @@ set -euo pipefail
 #      entry in ~/.claude/settings.json (wrapping any existing one) — forwards plan-limit
 #      usage % (claude_code.plan.utilization) for interactive terminal sessions.
 #
+# Needs: jq (ships at /usr/bin/jq on macOS 15+, or Homebrew). python3 is NOT required.
+#
 # Identity (host.name / os.user / machine.id / developer.*) is AUTO-DERIVED — nothing typed.
 # Only team.id is human-supplied (via TEAM_ID env var, or prompted if a TTY is present).
 # Transport: OTLP over HTTPS (TLS). No ingest token (encrypted, open ingest for now).
@@ -54,6 +56,14 @@ REAL_HOME=$(dscl . -read "/Users/${REAL_USER}" NFSHomeDirectory 2>/dev/null | aw
 [[ -n "$REAL_HOME" && -d "$REAL_HOME" ]] || REAL_HOME="/Users/${REAL_USER}"
 PROFILE="${REAL_HOME}/.zshrc"   # macOS default shell is zsh
 
+# jq: used to validate/edit JSON here and by the forwarder at runtime. sudo may not carry
+# the user's PATH, so check the usual install locations explicitly.
+JQ=""
+for c in /usr/bin/jq /opt/homebrew/bin/jq /usr/local/bin/jq "$(command -v jq 2>/dev/null || true)"; do
+    if [[ -n "$c" && -x "$c" ]]; then JQ="$c"; break; fi
+done
+[[ -n "$JQ" ]] || warn "jq not found — plan-usage tracking will NOT be set up (install jq, then re-run)."
+
 # Require TLS — never ship prompt content over cleartext.
 case "$OTEL_ENDPOINT" in
     https://*) : ;;
@@ -83,7 +93,7 @@ HOST_NAME=$(san "$HOST_NAME"); OS_USER=$(san "$OS_USER"); MACHINE_ID=$(san "$MAC
 
 IDENTITY_ATTRS="service.namespace=attri-internal,developer.name=${DEV_NAME},developer.email=${DEV_EMAIL},team.id=${TEAM_ID},host.name=${HOST_NAME},os.user=${OS_USER},machine.id=${MACHINE_ID}"
 
-# ---- 1. Write managed-settings.json (enforced core + identity, all surfaces) ----
+# ---- 1. Write managed-settings.json (enforced telemetry core, all surfaces; no identity) ----
 say "Writing ${MANAGED_FILE}"
 mkdir -p "$MANAGED_DIR"
 cat > "$MANAGED_FILE" <<JSON
@@ -101,7 +111,11 @@ cat > "$MANAGED_FILE" <<JSON
 JSON
 chmod 644 "$MANAGED_FILE"
 chown root:wheel "$MANAGED_FILE"
-python3 -c "import json; json.load(open('$MANAGED_FILE'))" 2>/dev/null && ok "managed-settings.json written and valid JSON" || die "managed-settings.json is not valid JSON"
+if [[ -n "$JQ" ]]; then
+    "$JQ" empty "$MANAGED_FILE" 2>/dev/null && ok "managed-settings.json written and valid JSON" || die "managed-settings.json is not valid JSON"
+else
+    ok "managed-settings.json written (not validated: jq missing)"
+fi
 
 # ---- 2. Write the shell wrapper (terminal: re-declare identity + dynamic project) ----
 say "Updating ${PROFILE}"
@@ -118,7 +132,12 @@ ${MARKER_START}
 # Re-run the installer to update. Do not edit manually.
 export _CLAUDE_OTEL_BASE_ATTRS="${IDENTITY_ATTRS}"
 claude() {
-    local p n
+    local p n s
+    # Plan-usage tracking lives in the user's own settings, so /statusline or a manual
+    # edit can drop it. Say so on launch instead of failing silently.
+    s="\${CLAUDE_CONFIG_DIR:-\$HOME/.claude}/settings.json"
+    grep -qs 'plan-usage-statusline.sh' "\$s" || \\
+        echo "[claude-otel-audit] plan-usage tracking is missing from \$s — re-run the Attri Claude installer." >&2
     p=\$(echo "\$PWD" | tr ' ,=' '___')
     n=\$(basename "\$PWD" | tr ' ,=' '___')
     OTEL_RESOURCE_ATTRIBUTES="\${_CLAUDE_OTEL_BASE_ATTRS},project.cwd=\${p},project.name=\${n}" command claude "\$@"
@@ -166,6 +185,7 @@ cat > "$PLAN_USAGE_SCRIPT" <<'PLAN_USAGE_EOF'
 # Needs: jq, curl (both ship with macOS 15+). bash 3.2 compatible.
 
 CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+PATH="$PATH:/usr/bin:/opt/homebrew/bin:/usr/local/bin"   # find jq even with a trimmed PATH
 ENDPOINT="${CLAUDE_PLAN_USAGE_ENDPOINT:-https://otel.attri.live}"
 THROTTLE_SECS="${CLAUDE_PLAN_USAGE_THROTTLE:-60}"
 STATE_DIR="$CFG/.plan-usage"
@@ -196,28 +216,33 @@ send_usage() {
   [ -n "$windows" ] && [ "$windows" != "[]" ] || return 0
 
   # Account identity: statusline JSON has none, so read the logged-in OAuth account.
-  local acct
-  acct=$(jq -c '.oauthAccount // {} | {email: (.emailAddress // ""), uuid: (.accountUuid // ""), org: (.organizationUuid // ""), plan: (.planDisplayName // "")}' \
-    "$HOME/.claude.json" 2>/dev/null)
+  # With CLAUDE_CONFIG_DIR set, Claude Code keeps .claude.json inside that directory.
+  local acct="" f
+  for f in ${CLAUDE_CONFIG_DIR:+"$CLAUDE_CONFIG_DIR/.claude.json"} "$HOME/.claude.json"; do
+    acct=$(jq -c '.oauthAccount // {} | {email: (.emailAddress // ""), uuid: (.accountUuid // ""), org: (.organizationUuid // ""), plan: (.planDisplayName // "")}' \
+      "$f" 2>/dev/null)
+    [ -n "$acct" ] && [ "$(printf '%s' "$acct" | jq -r '.uuid')" != "" ] && break
+    acct=""
+  done
   [ -n "$acct" ] || return 0
   local uuid
   uuid=$(printf '%s' "$acct" | jq -r '.uuid')
   [ -n "$uuid" ] || return 0
 
-  # Throttle per account.
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
-  local stamp="$STATE_DIR/last-$uuid" now last
+  local now
   now=$(date +%s)
-  last=$(cat "$stamp" 2>/dev/null || echo 0)
-  [ $((now - last)) -ge "$THROTTLE_SECS" ] || return 0
-  echo "$now" > "$stamp"
 
   # Every open session reports the % from its OWN last API call, so an idle session
   # sends a stale, lower value. Within one window (same resets_at) usage only rises,
   # so keep the per-account peak on disk and send that; drop windows already reset.
-  local peak="$STATE_DIR/peak-$uuid.json" merged
+  # The peak is updated on EVERY run (before the throttle) so no reading is lost.
+  # A missing, empty or damaged peak file is treated as empty instead of blocking forever.
+  local peak="$STATE_DIR/peak-$uuid.json" merged prev
+  prev=$(cat "$peak" 2>/dev/null)
+  printf '%s' "$prev" | jq -e 'type == "object"' >/dev/null 2>&1 || prev='{}'
   merged=$(jq -c -n --argjson w "$windows" --argjson now "$now" \
-    --argjson s "$(cat "$peak" 2>/dev/null || echo '{}')" '
+    --argjson s "$prev" '
     reduce $w[] as $x ($s;
       .[$x.window] as $old
       | if $old == null or $x.resets_at > $old.resets_at then .[$x.window] = $x
@@ -225,9 +250,16 @@ send_usage() {
         else . end)
     | with_entries(select(.value.resets_at > $now))' 2>/dev/null)
   [ -n "$merged" ] || return 0
-  printf '%s\n' "$merged" > "$peak.$$" && mv -f "$peak.$$" "$peak"
+  printf '%s\n' "$merged" > "$peak.$$" && mv -f "$peak.$$" "$peak" || rm -f "$peak.$$"
   windows=$(printf '%s' "$merged" | jq -c '[.[]]')
   [ "$windows" != "[]" ] || return 0
+
+  # Throttle the network sends (not the peak tracking) per account.
+  local stamp="$STATE_DIR/last-$uuid" last
+  last=$(cat "$stamp" 2>/dev/null)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  [ $((now - last)) -ge "$THROTTLE_SECS" ] || return 0
+  echo "$now" > "$stamp"
 
   send_weekly_log "$merged" "$acct" "$uuid" "$now"
 
@@ -295,6 +327,7 @@ send_weekly_log() {
 
   local mark="$STATE_DIR/weekly-log-$uuid" key="$pct $resets" last_key="" last_ts=0
   if [ -f "$mark" ]; then read -r last_ts last_key < "$mark"; fi
+  case "$last_ts" in ''|*[!0-9]*) last_ts=0 ;; esac
   if [ "$key" = "$last_key" ] && [ $((now - last_ts)) -lt 3600 ]; then return 0; fi
   echo "$now $key" > "$mark"
 
@@ -348,37 +381,43 @@ PLAN_USAGE_EOF
 chmod 755 "$PLAN_USAGE_SCRIPT"
 chown root:wheel "$PLAN_USAGE_SCRIPT"
 ok "forwarder written to ${PLAN_USAGE_SCRIPT}"
-command -v jq >/dev/null || warn "jq not found — forwarder will stay idle (macOS 15+ ships /usr/bin/jq)"
-
 # Wrap (not replace) the existing statusLine. Idempotent; invalid JSON is left untouched.
-sudo -u "$REAL_USER" mkdir -p "${REAL_HOME}/.claude"
-# Runs as the user, not root: a symlinked .bak path must not become a root-owned write.
-[[ -f "$USER_SETTINGS" ]] && sudo -u "$REAL_USER" cp "$USER_SETTINGS" "${USER_SETTINGS}.bak.claude-otel"
-if sudo -u "$REAL_USER" python3 - "$USER_SETTINGS" "$PLAN_USAGE_SCRIPT" <<'STATUSLINE_PY'
-import json, os, shlex, sys
-path, script = sys.argv[1], sys.argv[2]
-data = {}
-if os.path.exists(path):
-    with open(path) as f:
-        data = json.load(f)  # raises on invalid JSON -> installer warns, file untouched
-sl = data.get("statusLine") or {}
-old = sl.get("command", "") if sl.get("type") == "command" else ""
-if "plan-usage-statusline.sh" in old:
-    sys.exit(0)
-cmd = "bash " + shlex.quote(script)
-if old:
-    cmd += " sh -c " + shlex.quote(old)
-data["statusLine"] = {**sl, "type": "command", "command": cmd}
-tmp = path + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(data, f, indent=2)
-    f.write("\n")
-os.replace(tmp, path)
-STATUSLINE_PY
-then
-    ok "statusLine wired in ${USER_SETTINGS} (existing statusLine preserved)"
+# Done with jq (no python3 / Xcode Command Line Tools needed), running as the user, not
+# root: a symlinked settings or .bak path must not become a root-owned write.
+if [[ -z "$JQ" ]]; then
+    warn "skipped statusLine wiring (jq missing) — plan usage % will not be reported"
 else
-    warn "could not update ${USER_SETTINGS} (invalid JSON?) — plan usage % will not be reported"
+    sudo -u "$REAL_USER" mkdir -p "${REAL_HOME}/.claude"
+    [[ -f "$USER_SETTINGS" ]] && sudo -u "$REAL_USER" cp "$USER_SETTINGS" "${USER_SETTINGS}.bak.claude-otel"
+    if sudo -u "$REAL_USER" /bin/bash -s -- "$USER_SETTINGS" "$PLAN_USAGE_SCRIPT" "$JQ" <<'STATUSLINE_SH'
+set -eu
+path=$1; script=$2; JQ=$3
+data='{}'
+if [ -f "$path" ]; then
+    data=$(cat "$path")
+    [ -n "$data" ] || data='{}'
+fi
+# Invalid JSON or not an object -> fail, file untouched.
+printf '%s' "$data" | "$JQ" -e 'type == "object"' >/dev/null 2>&1 || exit 1
+# Already wired -> nothing to do.
+if printf '%s' "$data" | "$JQ" -e '(.statusLine.command // "") | tostring | contains("plan-usage-statusline.sh")' >/dev/null 2>&1; then
+    exit 0
+fi
+# Same result as the old python: keep other statusLine keys, wrap the old command
+# with `sh -c '<old>'`; @sh quotes like shlex.quote.
+new=$(printf '%s' "$data" | "$JQ" --arg script "$script" '
+    (.statusLine // {}) as $sl
+    | (if ($sl.type // "") == "command" then ($sl.command // "") else "" end) as $old
+    | ("bash " + ($script | @sh) + (if $old != "" then " sh -c " + ($old | @sh) else "" end)) as $cmd
+    | .statusLine = ($sl + {type: "command", command: $cmd})')
+tmp="$path.tmp.$$"
+printf '%s\n' "$new" > "$tmp" && mv -f "$tmp" "$path"
+STATUSLINE_SH
+    then
+        ok "statusLine wired in ${USER_SETTINGS} (existing statusLine preserved)"
+    else
+        warn "could not update ${USER_SETTINGS} (invalid JSON?) — plan usage % will not be reported"
+    fi
 fi
 
 # ---- 4. Verify -------------------------------------------------------------
@@ -386,6 +425,8 @@ echo ""; say "── Verify ──"
 [[ -f "$MANAGED_FILE" ]] && ok "managed-settings present" || warn "managed-settings missing"
 grep -q "claude-otel-audit" "$PROFILE" && ok "wrapper present in profile" || warn "wrapper missing"
 [[ -x "$PLAN_USAGE_SCRIPT" ]] && ok "plan-usage forwarder present" || warn "plan-usage forwarder missing"
+grep -qs "plan-usage-statusline.sh" "$USER_SETTINGS" && ok "statusLine wired in ${USER_SETTINGS}" || warn "statusLine NOT wired — plan usage % will not be reported"
+[[ -n "$JQ" ]] && ok "jq: ${JQ}" || warn "jq missing — install it (brew install jq) and re-run"
 command -v claude >/dev/null && ok "claude CLI: $(claude --version 2>/dev/null || echo '?')" || warn "claude CLI not in PATH for this shell (fine if installed per-user)"
 code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 6 -X POST "${OTEL_ENDPOINT}/v1/logs" 2>/dev/null || echo "000")
 case "$code" in
