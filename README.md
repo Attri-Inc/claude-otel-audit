@@ -29,6 +29,11 @@ machine ID, git email — is auto-detected.
    In SigNoz use **Latest** within series, **Max** across series, grouped by `user.email`
    and `window`. It sends the per-account peak within each window, because idle sessions
    hold stale (lower) readings.
+   The weekly limit is also sent as a log row (`event.name = attri.weekly_limit`) with
+   `weekly.used_pct`, `weekly.resets_at` and `weekly.resets_day`. For a weekly table per
+   account, open **Logs Explorer → Table**, filter `event.name = 'attri.weekly_limit'`,
+   aggregate **Max** of `weekly.used_pct`, group by `user.email`, `weekly.resets_at`,
+   `weekly.resets_day`.
 
 Usage metrics, prompts, and per-directory activity are viewable in SigNoz
 (`https://signoz.attri.live`).

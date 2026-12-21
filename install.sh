@@ -229,6 +229,8 @@ send_usage() {
   windows=$(printf '%s' "$merged" | jq -c '[.[]]')
   [ "$windows" != "[]" ] || return 0
 
+  send_weekly_log "$merged" "$acct" "$uuid" "$now"
+
   local payload
   payload=$(jq -n -c \
     --argjson w "$windows" --argjson a "$acct" \
@@ -277,6 +279,66 @@ send_usage() {
     return 0
   fi
   curl -s -o /dev/null --max-time 5 -X POST "$ENDPOINT/v1/metrics" \
+    -H 'Content-Type: application/json' --data "$payload"
+}
+
+# Weekly limit as an OTLP log record, one per account per week: SigNoz's Logs Explorer
+# Table view can then show email / peak % / reset date without needing a dashboard.
+# Sent when the weekly % or reset changes, plus an hourly heartbeat so any time-range
+# filter still finds the account.
+send_weekly_log() {
+  local merged="$1" acct="$2" uuid="$3" now="$4"
+  local pct resets
+  pct=$(printf '%s' "$merged" | jq -r '.seven_day.pct // empty')
+  resets=$(printf '%s' "$merged" | jq -r '.seven_day.resets_at // empty')
+  [ -n "$pct" ] && [ -n "$resets" ] || return 0
+
+  local mark="$STATE_DIR/weekly-log-$uuid" key="$pct $resets" last_key="" last_ts=0
+  if [ -f "$mark" ]; then read -r last_ts last_key < "$mark"; fi
+  if [ "$key" = "$last_key" ] && [ $((now - last_ts)) -lt 3600 ]; then return 0; fi
+  echo "$now $key" > "$mark"
+
+  # UTC so every machine labels the same reset identically.
+  local resets_date resets_day
+  resets_date=$(TZ=UTC date -r "$resets" '+%Y-%m-%d %H:%M UTC')
+  resets_day=$(TZ=UTC date -r "$resets" '+%A')
+
+  local payload
+  payload=$(jq -n -c --argjson a "$acct" --arg base "${_CLAUDE_OTEL_BASE_ATTRS:-}" \
+    --argjson pct "$pct" --argjson resets "$resets" \
+    --arg rdate "$resets_date" --arg rday "$resets_day" --arg ts "${now}000000000" '
+    def kv(k; v): {key: k, value: {stringValue: (v | tostring)}};
+    {resourceLogs: [{
+      resource: {attributes: (
+        [kv("service.name"; "claude-code")]
+        + ($base | split(",") | map(select(contains("=")) | split("=") | kv(.[0]; .[1:] | join("="))))
+      )},
+      scopeLogs: [{
+        scope: {name: "attri.plan-usage-statusline", version: "1"},
+        logRecords: [{
+          timeUnixNano: $ts,
+          severityText: "INFO",
+          body: {stringValue: "weekly limit \($a.email): \($pct)% used, resets \($rday) \($rdate)"},
+          attributes: ([
+            kv("event.name"; "attri.weekly_limit"),
+            kv("user.email"; $a.email),
+            kv("user.account_uuid"; $a.uuid),
+            kv("organization.id"; $a.org),
+            kv("plan"; $a.plan),
+            {key: "weekly.used_pct", value: {doubleValue: $pct}},
+            kv("weekly.resets_at"; $rdate),
+            kv("weekly.resets_day"; $rday)
+          ] | map(select(.value.stringValue != "")))
+        }]
+      }]
+    }]}')
+  [ -n "$payload" ] || return 0
+
+  if [ "${CLAUDE_PLAN_USAGE_DRY_RUN:-}" = "1" ]; then
+    printf '%s\n' "$payload" > "$STATE_DIR/last-weekly-log.json"
+    return 0
+  fi
+  curl -s -o /dev/null --max-time 5 -X POST "$ENDPOINT/v1/logs" \
     -H 'Content-Type: application/json' --data "$payload"
 }
 
