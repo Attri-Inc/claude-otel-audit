@@ -1,0 +1,26 @@
+name: Attri Dev Kit
+on:
+  push:
+    branches: [main, master, dev, dev-*, develop, qa, uat, staging]
+    paths-ignore: ['**/*.md', 'docs/**', '.github/ISSUE_TEMPLATE/**', '.github/CODEOWNERS', 'LICENSE', '*.txt', '.gitignore', '.editorconfig']
+  pull_request:
+    branches: [main, master, dev, dev-*, develop, qa, uat, staging, release/*]
+    # No paths-ignore on pull_request: a filtered-out PR never reports "Gate passed" and stays blocked.
+concurrency:
+  group: attri-dev-kit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+  id-token: write
+  attestations: write
+  actions: read
+jobs:
+  attri-dev-kit:
+    uses: Attri-Inc/attri-dev-kit/.github/workflows/gate.yml@main
+    with:
+      tier: auto
+      languages: auto
+      fail-on: high
+    secrets: inherit
